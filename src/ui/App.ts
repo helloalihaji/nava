@@ -66,6 +66,13 @@ function renderTurnCard(turn: ConversationTurn, state: AppState, copiedId: numbe
   `;
 }
 
+function paneHeading(code: string): string {
+  const l = getLang(code);
+  return l.nativeName.toLowerCase() === l.name.toLowerCase()
+    ? l.name
+    : `${l.nativeName} · ${l.name}`;
+}
+
 function renderSplitView(state: AppState): string {
   const langA = getLang(state.langA);
   const langB = getLang(state.langB);
@@ -102,13 +109,13 @@ function renderSplitView(state: AppState): string {
     <div class="split-stage">
       <section class="split-pane top" aria-label="Person B (${esc(langB.name)})">
         <div class="split-pane-head">
-          <span class="who">${esc(langB.nativeName)} · ${esc(langB.name)}</span>
-          ${latest?.isLive ? `<span class="live-dot"></span>` : ""}
+          <span class="who">${esc(paneHeading(state.langB))}</span>
+          ${isListening ? `<span class="split-live-pill"><span class="live-dot"></span>Listening</span>` : ""}
         </div>
-        <div class="split-hero ${!textForB ? "placeholder" : ""}" dir="${langB.dir}" lang="${esc(langB.code)}">
-          ${textForB ? esc(textForB) : esc(`Ready for ${langB.name}`)}
+        <div class="split-hero ${!textForB ? "placeholder" : ""}" data-split-hero="B" dir="${langB.dir}" lang="${esc(langB.code)}">
+          ${textForB ? esc(textForB) : esc(isListening ? `Speak ${langB.name}…` : `Tap mic for ${langB.name}`)}
         </div>
-        ${subForB ? `<div class="split-sub" dir="${langA.dir}" lang="${esc(langA.code)}">${esc(subForB)}</div>` : ""}
+        <div class="split-sub" data-split-sub="B" dir="${langA.dir}" lang="${esc(langA.code)}">${subForB ? esc(subForB) : ""}</div>
       </section>
 
       <div class="split-center-bar">
@@ -130,18 +137,28 @@ function renderSplitView(state: AppState): string {
           </button>
         </div>
 
-        <button class="pack-btn" data-action="toggle-split" type="button">Exit Split</button>
+        <div class="split-right-tools">
+          <button
+            class="tool-btn ${state.autoSpeak ? "active" : ""}"
+            data-toggle="autoSpeak"
+            aria-label="Toggle auto-speak"
+            type="button"
+          >
+            ${state.autoSpeak ? ICONS.volume : ICONS.volumeOff}
+          </button>
+          <button class="pack-btn" data-action="toggle-split" type="button">Exit</button>
+        </div>
       </div>
 
       <section class="split-pane bottom" aria-label="Person A (${esc(langA.name)})">
         <div class="split-pane-head">
-          <span class="who">${esc(langA.nativeName)} · ${esc(langA.name)}</span>
-          ${latest?.isLive ? `<span class="live-dot"></span>` : ""}
+          <span class="who">${esc(paneHeading(state.langA))}</span>
+          ${isListening ? `<span class="split-live-pill"><span class="live-dot"></span>Listening</span>` : ""}
         </div>
-        <div class="split-hero ${!textForA ? "placeholder" : ""}" dir="${langA.dir}" lang="${esc(langA.code)}">
-          ${textForA ? esc(textForA) : esc(`Ready for ${langA.name}`)}
+        <div class="split-hero ${!textForA ? "placeholder" : ""}" data-split-hero="A" dir="${langA.dir}" lang="${esc(langA.code)}">
+          ${textForA ? esc(textForA) : esc(isListening ? `Speak ${langA.name}…` : `Tap mic for ${langA.name}`)}
         </div>
-        ${subForA ? `<div class="split-sub" dir="${langB.dir}" lang="${esc(langB.code)}">${esc(subForA)}</div>` : ""}
+        <div class="split-sub" data-split-sub="A" dir="${langB.dir}" lang="${esc(langB.code)}">${subForA ? esc(subForA) : ""}</div>
       </section>
     </div>
   `;
@@ -172,7 +189,74 @@ export function mountApp(root: HTMLElement) {
     ring.style.opacity = opacity.toFixed(3);
   };
 
+  const patchWhileHolding = (state: AppState) => {
+    updateVolumeRing(state);
+    const btn = root.querySelector<HTMLElement>("[data-record-btn]");
+    const isListening = state.micState === "listening";
+    const isPreparing = state.micState === "preparing" || state.micState === "finalizing";
+    if (btn) {
+      btn.classList.toggle("listening", isListening);
+      btn.classList.toggle("preparing", isPreparing);
+      btn.innerHTML = isListening ? ICONS.stop : ICONS.mic;
+    }
+    const statusEl = root.querySelector<HTMLElement>(".status-text");
+    if (statusEl) {
+      statusEl.classList.toggle("error", Boolean(state.errorText));
+      statusEl.textContent = state.errorText || state.statusText;
+    }
+    const hintEl = root.querySelector<HTMLElement>(".record-hint");
+    if (hintEl) {
+      hintEl.textContent = isListening
+        ? state.holdMode
+          ? "Release to translate"
+          : "Tap to stop · auto end-of-turn"
+        : "Tap to converse · Hold to talk";
+    }
+    const threadEl = root.querySelector<HTMLElement>("[data-thread]");
+    if (threadEl && (state.turns.length > 0 || state.liveTurn)) {
+      threadEl.innerHTML = [
+        ...state.turns.map((t) => renderTurnCard(t, state, copiedId)),
+        ...(state.liveTurn ? [renderTurnCard(state.liveTurn, state, copiedId)] : []),
+      ].join("");
+      threadEl.scrollTop = threadEl.scrollHeight;
+    }
+    if (state.splitMode) {
+      const latest = state.liveTurn || state.turns[state.turns.length - 1] || null;
+      const heroB = root.querySelector<HTMLElement>('[data-split-hero="B"]');
+      const subB = root.querySelector<HTMLElement>('[data-split-sub="B"]');
+      const heroA = root.querySelector<HTMLElement>('[data-split-hero="A"]');
+      const subA = root.querySelector<HTMLElement>('[data-split-sub="A"]');
+      if (latest && heroA && heroB) {
+        const textB =
+          latest.targetLang === state.langB
+            ? latest.translation || (latest.isTranslating ? "…" : "")
+            : `${latest.transcript}${latest.partialTail ? " " + latest.partialTail : ""}`;
+        const textA =
+          latest.targetLang === state.langA
+            ? latest.translation || (latest.isTranslating ? "…" : "")
+            : `${latest.transcript}${latest.partialTail ? " " + latest.partialTail : ""}`;
+        if (textB) {
+          heroB.classList.remove("placeholder");
+          heroB.textContent = textB;
+        }
+        if (textA) {
+          heroA.classList.remove("placeholder");
+          heroA.textContent = textA;
+        }
+        if (subB) subB.textContent = latest.targetLang === state.langB ? latest.transcript : latest.translation;
+        if (subA) subA.textContent = latest.targetLang === state.langA ? latest.transcript : latest.translation;
+      }
+    }
+  };
+
   const render = (state: AppState, force = false) => {
+    // Never tear down the touched [data-record-btn] on iOS Safari while finger is held down!
+    if (pointerActive && !force) {
+      prevState = state;
+      patchWhileHolding(state);
+      return;
+    }
+
     // Fast path: when ONLY audioLevel changed (25 Hz during speech), update volume ring without touching DOM!
     if (
       !force &&
@@ -450,6 +534,7 @@ export function mountApp(root: HTMLElement) {
     } else {
       void controller.startListening(false);
     }
+    render(controller.getState(), true);
   };
 
   window.addEventListener("pointerup", endRecordGesture);

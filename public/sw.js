@@ -4,7 +4,7 @@
 //    also works on static hosts like GitHub Pages that don't support custom HTTP headers.
 // 3. Passes cross-origin model downloads straight through to our OPFS/IndexedDB packStore.
 
-const CACHE_NAME = "nava-shell-v1";
+const CACHE_NAME = "nava-shell-v2";
 
 const PRECACHE_URLS = [
   "./",

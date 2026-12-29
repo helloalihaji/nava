@@ -24,29 +24,40 @@ interface ActiveTurnCtx {
   sourceLang: string;
   targetLang: string;
   asrFile: string;
+  preRoll: Float32Array[];
   chunks: Float32Array[];
   totalSamples: number;
+  speechStarted: boolean;
+  voiceStreak: number;
+  speechSamples: number;
+  silenceAfterVoiceSamples: number;
+  noiseFloor: number;
   committed: AsrWord[];
   open: AsrWord[];
   tail: AsrWord[];
   lidStep: number;
   lidBusy: boolean;
   lidConfirmed: boolean;
+  lastLidAt: number;
   detectedConfidence?: number;
   lastDraftSrc: string;
   draftTimer: ReturnType<typeof setTimeout> | null;
   draftInFlight: boolean;
+  replaying: boolean;
   finalizing: boolean;
 }
 
 const LID_CHECKS: Array<[number, number, number]> = [
-  // [minTotalAudioSec, minSpeechSec, minConfidence]
-  [0.95, 0.55, 0.78],
-  [2.1, 1.1, 0.68],
-  [4.2, 2.2, 0.62],
+  // [minSpeechWindowSec, minVadSpeechSec, minConfidence]
+  [0.65, 0.42, 0.78],
+  [1.35, 0.85, 0.68],
+  [2.6, 1.5, 0.62],
 ];
 
+const PRE_ROLL_CHUNKS = 12; // ~480 ms pre-roll so replay never clips the first syllable
 const MAX_TURN_SAMPLES = 30 * 16000;
+const SILENCE_FALLBACK_SAMPLES = Math.round(1.45 * 16000); // 1.45 s silence after speech
+const MIN_SPEECH_FOR_FALLBACK = Math.round(0.42 * 16000);
 
 function loadPref<T>(key: string, fallback: T): T {
   try {
@@ -441,21 +452,41 @@ export class ConversationController {
       sourceLang,
       targetLang,
       asrFile: file,
+      preRoll: [],
       chunks: [],
       totalSamples: 0,
+      speechStarted: false,
+      voiceStreak: 0,
+      speechSamples: 0,
+      silenceAfterVoiceSamples: 0,
+      noiseFloor: 0.004,
       committed: [],
       open: [],
       tail: [],
       lidStep: 0,
       lidBusy: false,
       lidConfirmed: this.state.speakerOverride !== "auto",
+      lastLidAt: 0,
       lastDraftSrc: "",
       draftTimer: null,
       draftInFlight: false,
+      replaying: false,
       finalizing: false,
     };
     this.activeTurn = turn;
     await engineManager.startAsrTurn(file, sourceLang, id);
+  }
+
+  private beginTurnSpeech(turn: ActiveTurnCtx) {
+    if (turn.speechStarted) return;
+    turn.speechStarted = true;
+    for (const c of turn.preRoll) {
+      if (turn.totalSamples < MAX_TURN_SAMPLES) {
+        turn.chunks.push(c);
+        turn.totalSamples += c.length;
+      }
+    }
+    turn.preRoll = [];
   }
 
   private onMicChunk(pcm: Float32Array, rms: number) {
@@ -472,15 +503,65 @@ export class ConversationController {
     const turn = this.activeTurn;
     if (!turn || turn.finalizing || this.state.micState !== "listening") return;
 
-    if (turn.totalSamples < MAX_TURN_SAMPLES) {
-      turn.chunks.push(pcm.slice());
-      turn.totalSamples += pcm.length;
+    // Adaptive ambient noise floor & voice activity gate so dead silence between speakers
+    // never fills turn.chunks or poisons tinylid.
+    const voiceThr = Math.max(0.011, turn.noiseFloor * 2.6);
+    const isVoice = rms > voiceThr;
+
+    if (!turn.speechStarted) {
+      if (isVoice) {
+        turn.voiceStreak++;
+        if (turn.voiceStreak >= 2) {
+          this.beginTurnSpeech(turn);
+          turn.speechSamples += pcm.length;
+        } else {
+          turn.preRoll.push(pcm.slice());
+          if (turn.preRoll.length > PRE_ROLL_CHUNKS) turn.preRoll.shift();
+        }
+      } else {
+        turn.voiceStreak = 0;
+        turn.noiseFloor = turn.noiseFloor * 0.94 + Math.min(rms, 0.03) * 0.06;
+        turn.preRoll.push(pcm.slice());
+        if (turn.preRoll.length > PRE_ROLL_CHUNKS) turn.preRoll.shift();
+      }
     }
 
-    engineManager.pushAudio(pcm, turn.id);
+    if (turn.speechStarted) {
+      if (turn.totalSamples < MAX_TURN_SAMPLES) {
+        turn.chunks.push(pcm.slice());
+        turn.totalSamples += pcm.length;
+      }
+      if (isVoice) {
+        turn.speechSamples += pcm.length;
+        turn.silenceAfterVoiceSamples = 0;
+      } else {
+        turn.silenceAfterVoiceSamples += pcm.length;
+      }
+    }
 
-    if (this.state.speakerOverride === "auto") {
+    if (!turn.replaying) {
+      engineManager.pushAudio(pcm, turn.id);
+    }
+
+    if (this.state.speakerOverride === "auto" && turn.speechStarted && !turn.replaying) {
       this.maybeRunLiveLid(turn);
+    }
+
+    // Silence-after-speech fallback: handles both models without an EOU head and short phrases
+    // spoken in the OTHER language (where the active wrong-language ASR emitted 0 commits).
+    if (
+      turn.speechStarted &&
+      !turn.replaying &&
+      !turn.finalizing &&
+      !this.state.holdMode &&
+      turn.speechSamples >= MIN_SPEECH_FOR_FALLBACK &&
+      turn.silenceAfterVoiceSamples >= SILENCE_FALLBACK_SAMPLES
+    ) {
+      if (this.state.continuousLoop) {
+        void this.finalizeActiveTurn(true);
+      } else {
+        void this.stopListening();
+      }
     }
   }
 
@@ -495,19 +576,24 @@ export class ConversationController {
   }
 
   private maybeRunLiveLid(turn: ActiveTurnCtx) {
-    if (turn.lidBusy || turn.finalizing || turn.lidStep >= LID_CHECKS.length) return;
+    if (turn.lidBusy || turn.finalizing || turn.replaying || turn.lidStep >= LID_CHECKS.length) return;
+    const now = performance.now();
+    if (now - turn.lastLidAt < 320) return;
+
     const [minAudioSec, minSpeechSec, minConf] = LID_CHECKS[turn.lidStep];
     if (turn.totalSamples < minAudioSec * 16000) return;
 
     turn.lidBusy = true;
+    turn.lastLidAt = now;
     const pcm = this.concatChunks(turn.chunks, turn.totalSamples);
 
     engineManager
       .detectPair(pcm, this.state.langA, this.state.langB)
       .then((res) => {
         turn.lidBusy = false;
-        if (this.activeTurn !== turn || turn.finalizing) return;
+        if (this.activeTurn !== turn || turn.finalizing || turn.replaying) return;
         if (res.speechSec < minSpeechSec || !res.winner) return;
+        if (typeof res.pairMass === "number" && res.pairMass < 0.08) return;
 
         turn.lidStep++;
         if (res.confidence < minConf) return;
@@ -534,10 +620,11 @@ export class ConversationController {
     newSourceLang: string,
     confidence: number
   ) {
-    if (this.activeTurn !== turn || turn.finalizing) return;
+    if (this.activeTurn !== turn || turn.finalizing || turn.replaying) return;
     const plan = resolveAsrPlan(this.state.langA, this.state.langB, packStore.getCachedIds());
     const newFile = plan.fileForLang[newSourceLang] || plan.files[0];
 
+    turn.replaying = true;
     turn.sourceLang = newSourceLang;
     turn.targetLang = this.otherLang(newSourceLang);
     turn.asrFile = newFile;
@@ -549,7 +636,11 @@ export class ConversationController {
       this.patch({ statusText: `Switching to ${getLang(newSourceLang).name}…` });
     }
 
-    await engineManager.replayAsrTurn(newFile, newSourceLang, turn.chunks, turn.id, false);
+    try {
+      await engineManager.replayAsrTurn(newFile, newSourceLang, turn.chunks, turn.id, false);
+    } finally {
+      turn.replaying = false;
+    }
     if (this.state.micState === "listening") {
       this.updateListeningStatus();
     }
@@ -565,10 +656,15 @@ export class ConversationController {
       turn.tail = [];
     }
 
-    let gotEou = false;
+    let gotTurnEnd = false;
     for (const ev of env.events) {
       if (ev.type === "commit") {
-        turn.committed.push(...ev.words);
+        if (ev.words.length > 0) {
+          turn.committed.push(...ev.words);
+          // Models without an EOU head (e.g. TZF3 en-fa.tzf, en-ru-uk.tzf) signal end-of-turn
+          // by emitting `commit` after Silero VAD's silence pause (~1.6s).
+          if (!env.reset) gotTurnEnd = true;
+        }
         turn.open = [];
         turn.tail = [];
       } else if (ev.type === "replace") {
@@ -579,21 +675,23 @@ export class ConversationController {
         turn.open = ev.open;
         turn.tail = ev.tail;
       } else if (ev.type === "eou" && ev.p > 0.5) {
-        gotEou = true;
+        gotTurnEnd = true;
       }
     }
 
     const fullText = this.getTurnTranscript(turn);
     if (fullText) {
+      if (!turn.speechStarted) this.beginTurnSpeech(turn);
       this.syncLiveTurnBubble(turn);
       this.scheduleDraftTranslation(turn, fullText);
     }
 
     // Automatic VAD end-of-turn finalization in continuous Tap mode!
     if (
-      gotEou &&
+      gotTurnEnd &&
       fullText.length > 0 &&
       !turn.finalizing &&
+      !turn.replaying &&
       !this.state.holdMode &&
       this.state.micState === "listening"
     ) {
@@ -706,17 +804,19 @@ export class ConversationController {
       : await engineManager.stopAsr(turn.id);
     this.applyEventsToLists(tailEvents, turn.committed, turn.open, turn.tail);
 
-    // Final LID pass for short utterances that ended before mid-turn LID confirmed
+    // Final LID pass for short utterances OR when wrong-language ASR produced empty text
+    const preTranscript = this.getTurnTranscript(turn);
     if (
       this.state.speakerOverride === "auto" &&
-      !turn.lidConfirmed &&
-      turn.totalSamples >= 0.45 * 16000
+      (!turn.lidConfirmed || preTranscript.length === 0) &&
+      turn.totalSamples >= 0.4 * 16000
     ) {
       try {
         const pcm = this.concatChunks(turn.chunks, turn.totalSamples);
         const res = await engineManager.detectPair(pcm, this.state.langA, this.state.langB);
         const detectedWinner = res.winner;
-        if (detectedWinner && res.speechSec >= 0.4 && res.confidence >= 0.62) {
+        const hasEnoughMass = typeof res.pairMass !== "number" || res.pairMass >= 0.08;
+        if (detectedWinner && hasEnoughMass && res.speechSec >= 0.38 && res.confidence >= 0.6) {
           turn.detectedConfidence = res.confidence;
           if (detectedWinner !== turn.sourceLang) {
             const plan = resolveAsrPlan(this.state.langA, this.state.langB, packStore.getCachedIds());
