@@ -60,6 +60,7 @@ let activeFile: string | null = null;
 let activeModelPtr = 0;
 let activeModelLangs: string[] = [];
 let sessionPtr = 0;
+let sessionTurnId = -1;
 
 function putBytes(bytes: Uint8Array): [number, number] {
   const ptr = ex!.tinyasr_alloc(bytes.length);
@@ -92,6 +93,7 @@ function dropSession() {
   if (sessionPtr && ex) {
     ex.tinyasr_session_free(sessionPtr);
     sessionPtr = 0;
+    sessionTurnId = -1;
   }
 }
 
@@ -185,6 +187,7 @@ function finishSession(): AsrEvent[] {
   const ev = parseEvents(ex!.tinyasr_session_finish(sessionPtr));
   ex!.tinyasr_session_free(sessionPtr);
   sessionPtr = 0;
+  sessionTurnId = -1;
   return ev;
 }
 
@@ -213,9 +216,10 @@ self.onmessage = async (ev: MessageEvent) => {
         loadSingleModel(m.file, m.buf);
       }
       startSession(m.lang);
+      sessionTurnId = m.turnId ?? -1;
       self.postMessage({ type: "started", lang: m.lang, file: activeFile, turnId: m.turnId });
     } else if (m.type === "audio") {
-      if (!sessionPtr) return;
+      if (!sessionPtr || (m.turnId !== undefined && m.turnId !== sessionTurnId)) return;
       const pcm = m.pcm as Float32Array;
       const events = withPcm(pcm, (ptr) =>
         parseEvents(ex!.tinyasr_session_push(sessionPtr, ptr, pcm.length))
@@ -229,6 +233,7 @@ self.onmessage = async (ev: MessageEvent) => {
         loadSingleModel(m.file, m.buf);
       }
       startSession(m.lang);
+      sessionTurnId = m.turnId ?? -1;
       const collected: AsrEvent[] = [];
       for (const chunk of m.chunks as Float32Array[]) {
         const chunkEvents = withPcm(chunk, (ptr) =>
@@ -248,7 +253,7 @@ self.onmessage = async (ev: MessageEvent) => {
         events: collected,
       });
     } else if (m.type === "finishTurn") {
-      const events = finishSession();
+      const events = m.turnId === undefined || m.turnId === sessionTurnId ? finishSession() : [];
       self.postMessage({
         type: "turnFinished",
         turnId: m.turnId,

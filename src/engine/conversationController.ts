@@ -100,6 +100,7 @@ export class ConversationController {
       continuousLoop: loadPref<boolean>("nava.continuousLoop", true),
       showMoreLanguages: loadPref<boolean>("nava.moreLangs", false),
       micState: "idle",
+      activeSpeakingLang: null,
       holdMode: false,
       audioLevel: 0,
       statusText: "Checking offline packs…",
@@ -420,6 +421,7 @@ export class ConversationController {
       this.activeTurn = null;
       this.patch({
         micState: "idle",
+        activeSpeakingLang: null,
         holdMode: false,
         audioLevel: 0,
         liveTurn: null,
@@ -433,12 +435,48 @@ export class ConversationController {
     const mode = this.state.speakerOverride;
     const a = getLang(this.state.langA).code.toUpperCase();
     const b = getLang(this.state.langB).code.toUpperCase();
-    const src = this.activeTurn ? getLang(this.activeTurn.sourceLang).name : "";
+    const srcLang = this.activeTurn?.sourceLang ?? null;
+    const src = srcLang ? getLang(srcLang).name : "";
     const statusText =
       mode === "auto"
         ? `Listening · Auto (${a} / ${b})`
         : `Listening · ${src}`;
-    this.patch({ micState: "listening", statusText });
+    this.patch({ micState: "listening", activeSpeakingLang: srcLang, statusText });
+  }
+
+  /**
+   * Face-to-face Split Mode tap-a-pane shortcut:
+   * - Idle -> locks that side's language and starts listening immediately.
+   * - Listening on the OTHER side (or Auto) -> finishes current turn and seamlessly starts listening on the tapped side.
+   * - Already listening on THIS same side -> finishes & translates immediately and stops listening.
+   */
+  async tapPaneToSpeak(side: "A" | "B"): Promise<void> {
+    this.mic.unlockAudioContext();
+    const targetLang = side === "A" ? this.state.langA : this.state.langB;
+    const st = this.getState();
+
+    if (st.micState === "preparing" || st.micState === "finalizing") return;
+
+    if (st.micState === "idle") {
+      this.patch({ speakerOverride: side });
+      await this.startListening(false);
+      return;
+    }
+
+    // Already listening:
+    if (st.speakerOverride === side) {
+      await this.stopListening();
+      return;
+    }
+
+    // Switching directly from the other speaker (or Auto) -> commit previous turn & immediately open new turn in targetLang!
+    this.patch({ speakerOverride: side });
+    if (this.activeTurn && !this.activeTurn.finalizing) {
+      await this.finalizeActiveTurn(true);
+    } else if (this.mic.isRunning()) {
+      await this.openNewTurn(targetLang);
+      this.updateListeningStatus();
+    }
   }
 
   private async openNewTurn(sourceLang: string): Promise<void> {
@@ -503,9 +541,9 @@ export class ConversationController {
     const turn = this.activeTurn;
     if (!turn || turn.finalizing || this.state.micState !== "listening") return;
 
-    // Adaptive ambient noise floor & voice activity gate so dead silence between speakers
-    // never fills turn.chunks or poisons tinylid.
-    const voiceThr = Math.max(0.011, turn.noiseFloor * 2.6);
+    // Adaptive ambient noise floor & gentle voice gate so table-distance phone speech
+    // always registers while dead silence between speakers never poisons tinylid.
+    const voiceThr = Math.max(0.0028, turn.noiseFloor * 2.1);
     const isVoice = rms > voiceThr;
 
     if (!turn.speechStarted) {
@@ -520,7 +558,7 @@ export class ConversationController {
         }
       } else {
         turn.voiceStreak = 0;
-        turn.noiseFloor = turn.noiseFloor * 0.94 + Math.min(rms, 0.03) * 0.06;
+        turn.noiseFloor = turn.noiseFloor * 0.96 + Math.min(rms, 0.015) * 0.04;
         turn.preRoll.push(pcm.slice());
         if (turn.preRoll.length > PRE_ROLL_CHUNKS) turn.preRoll.shift();
       }
@@ -536,6 +574,23 @@ export class ConversationController {
         turn.silenceAfterVoiceSamples = 0;
       } else {
         turn.silenceAfterVoiceSamples += pcm.length;
+      }
+
+      // Self-heal if a stray noise (<0.42s) tripped speechStarted without producing any transcript:
+      // clear turn buffers after 2s of silence so the turn never gets stuck waiting forever.
+      if (
+        turn.speechSamples < MIN_SPEECH_FOR_FALLBACK &&
+        turn.silenceAfterVoiceSamples >= 2 * 16000 &&
+        this.getTurnTranscript(turn).length === 0
+      ) {
+        turn.speechStarted = false;
+        turn.voiceStreak = 0;
+        turn.speechSamples = 0;
+        turn.silenceAfterVoiceSamples = 0;
+        turn.chunks = [];
+        turn.totalSamples = 0;
+        turn.lidStep = 0;
+        turn.lidConfirmed = this.state.speakerOverride !== "auto";
       }
     }
 
@@ -682,6 +737,11 @@ export class ConversationController {
     const fullText = this.getTurnTranscript(turn);
     if (fullText) {
       if (!turn.speechStarted) this.beginTurnSpeech(turn);
+      // Real ASR words count as active speech so soft speakers aren't cut off and always finalize cleanly
+      turn.silenceAfterVoiceSamples = 0;
+      if (turn.speechSamples < MIN_SPEECH_FOR_FALLBACK) {
+        turn.speechSamples = MIN_SPEECH_FOR_FALLBACK;
+      }
       this.syncLiveTurnBubble(turn);
       this.scheduleDraftTranslation(turn, fullText);
     }
@@ -799,100 +859,112 @@ export class ConversationController {
       turn.draftTimer = null;
     }
 
-    const tailEvents = continueListening
-      ? await engineManager.finishAsrTurn(turn.id)
-      : await engineManager.stopAsr(turn.id);
-    this.applyEventsToLists(tailEvents, turn.committed, turn.open, turn.tail);
+    try {
+      const tailEvents = continueListening
+        ? await engineManager.finishAsrTurn(turn.id)
+        : await engineManager.stopAsr(turn.id);
+      this.applyEventsToLists(tailEvents, turn.committed, turn.open, turn.tail);
 
-    // Final LID pass for short utterances OR when wrong-language ASR produced empty text
-    const preTranscript = this.getTurnTranscript(turn);
-    if (
-      this.state.speakerOverride === "auto" &&
-      (!turn.lidConfirmed || preTranscript.length === 0) &&
-      turn.totalSamples >= 0.4 * 16000
-    ) {
-      try {
-        const pcm = this.concatChunks(turn.chunks, turn.totalSamples);
-        const res = await engineManager.detectPair(pcm, this.state.langA, this.state.langB);
-        const detectedWinner = res.winner;
-        const hasEnoughMass = typeof res.pairMass !== "number" || res.pairMass >= 0.08;
-        if (detectedWinner && hasEnoughMass && res.speechSec >= 0.38 && res.confidence >= 0.6) {
-          turn.detectedConfidence = res.confidence;
-          if (detectedWinner !== turn.sourceLang) {
-            const plan = resolveAsrPlan(this.state.langA, this.state.langB, packStore.getCachedIds());
-            const file = plan.fileForLang[detectedWinner] || plan.files[0];
-            turn.sourceLang = detectedWinner;
-            turn.targetLang = this.otherLang(detectedWinner);
-            turn.asrFile = file;
-            turn.committed = [];
-            turn.open = [];
-            turn.tail = [];
+      // Final LID pass for short utterances OR when wrong-language ASR produced empty text
+      const preTranscript = this.getTurnTranscript(turn);
+      if (
+        this.state.speakerOverride === "auto" &&
+        (!turn.lidConfirmed || preTranscript.length === 0) &&
+        turn.totalSamples >= 0.4 * 16000
+      ) {
+        try {
+          const pcm = this.concatChunks(turn.chunks, turn.totalSamples);
+          const res = await engineManager.detectPair(pcm, this.state.langA, this.state.langB);
+          const detectedWinner = res.winner;
+          const hasEnoughMass = typeof res.pairMass !== "number" || res.pairMass >= 0.08;
+          if (detectedWinner && hasEnoughMass && res.speechSec >= 0.38 && res.confidence >= 0.6) {
+            turn.detectedConfidence = res.confidence;
+            if (detectedWinner !== turn.sourceLang) {
+              const plan = resolveAsrPlan(this.state.langA, this.state.langB, packStore.getCachedIds());
+              const file = plan.fileForLang[detectedWinner] || plan.files[0];
+              turn.sourceLang = detectedWinner;
+              turn.targetLang = this.otherLang(detectedWinner);
+              turn.asrFile = file;
+              turn.committed = [];
+              turn.open = [];
+              turn.tail = [];
 
-            const replayed = await new Promise<AsrEvent[]>((resolve) => {
-              const timeout = setTimeout(() => {
-                engineManager.onAsrEvents((e) => this.handleAsrEvents(e));
-                resolve([]);
-              }, 8000);
-              engineManager.onAsrEvents((env) => {
-                if (env.turnId === turn.id && env.finished) {
-                  clearTimeout(timeout);
-                  engineManager.onAsrEvents((e) => this.handleAsrEvents(e));
-                  resolve(env.events);
-                } else {
-                  this.handleAsrEvents(env);
-                }
-              });
-              void engineManager
-                .replayAsrTurn(file, detectedWinner, turn.chunks, turn.id, true)
-                .catch(() => {
-                  clearTimeout(timeout);
+              const replayed = await new Promise<AsrEvent[]>((resolve) => {
+                const timeout = setTimeout(() => {
                   engineManager.onAsrEvents((e) => this.handleAsrEvents(e));
                   resolve([]);
+                }, 6000);
+                engineManager.onAsrEvents((env) => {
+                  if (env.turnId === turn.id && env.finished) {
+                    clearTimeout(timeout);
+                    engineManager.onAsrEvents((e) => this.handleAsrEvents(e));
+                    resolve(env.events);
+                  } else {
+                    this.handleAsrEvents(env);
+                  }
                 });
-            });
-            this.applyEventsToLists(replayed, turn.committed, turn.open, turn.tail);
+                void engineManager
+                  .replayAsrTurn(file, detectedWinner, turn.chunks, turn.id, true)
+                  .catch(() => {
+                    clearTimeout(timeout);
+                    engineManager.onAsrEvents((e) => this.handleAsrEvents(e));
+                    resolve([]);
+                  });
+              });
+              this.applyEventsToLists(replayed, turn.committed, turn.open, turn.tail);
+            }
           }
+        } catch {
+          // Keep current transcript if final LID check fails
         }
-      } catch {
-        // Keep current transcript if final LID check fails
       }
-    }
 
-    const finalTranscript = this.getTurnTranscript(turn).replace(/\.\.\.$/, "").trim();
-    const draftTranslation =
-      this.state.liveTurn?.id === turn.id && this.state.liveTurn.targetLang === turn.targetLang
-        ? this.state.liveTurn.translation
-        : "";
+      const finalTranscript = this.getTurnTranscript(turn).replace(/\.\.\.$/, "").trim();
+      const draftTranslation =
+        this.state.liveTurn?.id === turn.id && this.state.liveTurn.targetLang === turn.targetLang
+          ? this.state.liveTurn.translation
+          : "";
 
-    this.activeTurn = null;
+      this.activeTurn = null;
 
-    if (finalTranscript) {
-      this.lastSpeakerLang = turn.sourceLang;
-      const committedTurn: ConversationTurn = {
-        id: turn.id,
-        sourceLang: turn.sourceLang,
-        targetLang: turn.targetLang,
-        transcript: finalTranscript,
-        partialTail: "",
-        translation: draftTranslation,
-        isLive: false,
-        isTranslating: true,
-        detectedConfidence: turn.detectedConfidence,
-        createdAt: Date.now(),
-      };
-      this.patch({
-        turns: [...this.state.turns, committedTurn],
-        liveTurn: null,
-      });
-      void this.runFinalTranslation(committedTurn);
-    } else {
-      this.patch({ liveTurn: null });
-    }
-
-    if (continueListening && this.mic.isRunning()) {
-      const nextLang = this.pickInitialTurnLang();
-      await this.openNewTurn(nextLang);
-      this.updateListeningStatus();
+      if (finalTranscript) {
+        this.lastSpeakerLang = turn.sourceLang;
+        const committedTurn: ConversationTurn = {
+          id: turn.id,
+          sourceLang: turn.sourceLang,
+          targetLang: turn.targetLang,
+          transcript: finalTranscript,
+          partialTail: "",
+          translation: draftTranslation,
+          isLive: false,
+          isTranslating: true,
+          detectedConfidence: turn.detectedConfidence,
+          createdAt: Date.now(),
+        };
+        this.patch({
+          turns: [...this.state.turns, committedTurn],
+          liveTurn: null,
+        });
+        void this.runFinalTranslation(committedTurn);
+      } else {
+        this.patch({ liveTurn: null });
+      }
+    } finally {
+      if (this.activeTurn === turn) {
+        this.activeTurn = null;
+      }
+      if (continueListening && this.mic.isRunning()) {
+        try {
+          const nextLang = this.pickInitialTurnLang();
+          await this.openNewTurn(nextLang);
+          this.updateListeningStatus();
+        } catch (err) {
+          this.patch({
+            errorText: err instanceof Error ? err.message : "Could not restart speech session",
+          });
+          void this.stopListening();
+        }
+      }
     }
   }
 
@@ -937,7 +1009,13 @@ export class ConversationController {
       await this.finalizeActiveTurn(false);
     }
 
-    this.patch({ micState: "idle", holdMode: false, audioLevel: 0, liveTurn: null });
+    this.patch({
+      micState: "idle",
+      activeSpeakingLang: null,
+      holdMode: false,
+      audioLevel: 0,
+      liveTurn: null,
+    });
     this.refreshReadyStatus();
   }
 

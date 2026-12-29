@@ -38,6 +38,7 @@ export interface AppState {
   continuousLoop: boolean;
   showMoreLanguages: boolean;
   micState: MicState;
+  activeSpeakingLang: string | null;
   holdMode: boolean;
   audioLevel: number;
   statusText: string;

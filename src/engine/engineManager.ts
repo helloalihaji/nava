@@ -156,6 +156,11 @@ export class EngineManager {
             }
           } else if (m.type === "error") {
             const err = new Error(m.text || "ASR worker error");
+            if (m.turnId && this.turnFinishWaiters.has(m.turnId)) {
+              const waiter = this.turnFinishWaiters.get(m.turnId)!;
+              this.turnFinishWaiters.delete(m.turnId);
+              waiter([]);
+            }
             if (m.reqId && this.asrPending.has(m.reqId)) {
               const p = this.asrPending.get(m.reqId)!;
               this.asrPending.delete(m.reqId);
@@ -405,7 +410,13 @@ export class EngineManager {
   finishAsrTurn(turnId: number): Promise<AsrEvent[]> {
     if (!this.asrWorker) return Promise.resolve([]);
     return new Promise<AsrEvent[]>((resolve) => {
-      this.turnFinishWaiters.set(turnId, resolve);
+      const timer = setTimeout(() => {
+        if (this.turnFinishWaiters.delete(turnId)) resolve([]);
+      }, 4500);
+      this.turnFinishWaiters.set(turnId, (evs) => {
+        clearTimeout(timer);
+        resolve(evs);
+      });
       this.asrWorker!.postMessage({ type: "finishTurn", turnId });
     });
   }
@@ -413,7 +424,13 @@ export class EngineManager {
   stopAsr(turnId: number): Promise<AsrEvent[]> {
     if (!this.asrWorker) return Promise.resolve([]);
     return new Promise<AsrEvent[]>((resolve) => {
-      this.turnFinishWaiters.set(turnId, resolve);
+      const timer = setTimeout(() => {
+        if (this.turnFinishWaiters.delete(turnId)) resolve([]);
+      }, 4500);
+      this.turnFinishWaiters.set(turnId, (evs) => {
+        clearTimeout(timer);
+        resolve(evs);
+      });
       this.asrWorker!.postMessage({ type: "stop", turnId });
     });
   }

@@ -104,16 +104,43 @@ function renderSplitView(state: AppState): string {
 
   const isListening = state.micState === "listening";
   const isPreparing = state.micState === "preparing" || state.micState === "finalizing";
+  const lockedA = isListening && state.speakerOverride === "A";
+  const lockedB = isListening && state.speakerOverride === "B";
+  const autoListening = isListening && state.speakerOverride === "auto";
+  const activeA = lockedA || (autoListening && state.activeSpeakingLang === state.langA);
+  const activeB = lockedB || (autoListening && state.activeSpeakingLang === state.langB);
+
+  const pillB = lockedB
+    ? `<span class="split-live-pill active"><span class="live-dot"></span>Speaking · Tap to stop</span>`
+    : autoListening
+      ? `<span class="split-live-pill"><span class="live-dot"></span>Listening · Tap to speak</span>`
+      : isListening
+        ? `<span class="split-tap-pill">Tap to reply</span>`
+        : `<span class="split-tap-pill">Tap to speak</span>`;
+
+  const pillA = lockedA
+    ? `<span class="split-live-pill active"><span class="live-dot"></span>Speaking · Tap to stop</span>`
+    : autoListening
+      ? `<span class="split-live-pill"><span class="live-dot"></span>Listening · Tap to speak</span>`
+      : isListening
+        ? `<span class="split-tap-pill">Tap to reply</span>`
+        : `<span class="split-tap-pill">Tap to speak</span>`;
 
   return `
     <div class="split-stage">
-      <section class="split-pane top" aria-label="Person B (${esc(langB.name)})">
+      <section
+        class="split-pane top ${activeB ? "is-speaking" : ""}"
+        data-split-pane="B"
+        role="button"
+        tabindex="0"
+        aria-label="Tap to speak ${esc(langB.name)}"
+      >
         <div class="split-pane-head">
           <span class="who">${esc(paneHeading(state.langB))}</span>
-          ${isListening ? `<span class="split-live-pill"><span class="live-dot"></span>Listening</span>` : ""}
+          ${pillB}
         </div>
         <div class="split-hero ${!textForB ? "placeholder" : ""}" data-split-hero="B" dir="${langB.dir}" lang="${esc(langB.code)}">
-          ${textForB ? esc(textForB) : esc(isListening ? `Speak ${langB.name}…` : `Tap mic for ${langB.name}`)}
+          ${textForB ? esc(textForB) : esc(lockedB ? `Speak ${langB.name}…` : `Tap anywhere here to speak ${langB.name}`)}
         </div>
         <div class="split-sub" data-split-sub="B" dir="${langA.dir}" lang="${esc(langA.code)}">${subForB ? esc(subForB) : ""}</div>
       </section>
@@ -150,13 +177,19 @@ function renderSplitView(state: AppState): string {
         </div>
       </div>
 
-      <section class="split-pane bottom" aria-label="Person A (${esc(langA.name)})">
+      <section
+        class="split-pane bottom ${activeA ? "is-speaking" : ""}"
+        data-split-pane="A"
+        role="button"
+        tabindex="0"
+        aria-label="Tap to speak ${esc(langA.name)}"
+      >
         <div class="split-pane-head">
           <span class="who">${esc(paneHeading(state.langA))}</span>
-          ${isListening ? `<span class="split-live-pill"><span class="live-dot"></span>Listening</span>` : ""}
+          ${pillA}
         </div>
         <div class="split-hero ${!textForA ? "placeholder" : ""}" data-split-hero="A" dir="${langA.dir}" lang="${esc(langA.code)}">
-          ${textForA ? esc(textForA) : esc(isListening ? `Speak ${langA.name}…` : `Tap mic for ${langA.name}`)}
+          ${textForA ? esc(textForA) : esc(lockedA ? `Speak ${langA.name}…` : `Tap anywhere here to speak ${langA.name}`)}
         </div>
         <div class="split-sub" data-split-sub="A" dir="${langB.dir}" lang="${esc(langB.code)}">${subForA ? esc(subForA) : ""}</div>
       </section>
@@ -178,6 +211,7 @@ export function mountApp(root: HTMLElement) {
   let holdTriggered = false;
   let downWhileListening = false;
   let pointerActive = false;
+  let paneDownPos: { x: number; y: number } | null = null;
 
   const updateVolumeRing = (state: AppState) => {
     const ring = root.querySelector<HTMLElement>("[data-vol-ring]");
@@ -263,6 +297,7 @@ export function mountApp(root: HTMLElement) {
       prevState &&
       prevState.audioLevel !== state.audioLevel &&
       prevState.micState === state.micState &&
+      prevState.activeSpeakingLang === state.activeSpeakingLang &&
       prevState.turns === state.turns &&
       prevState.liveTurn === state.liveTurn &&
       prevState.statusText === state.statusText &&
@@ -498,7 +533,16 @@ export function mountApp(root: HTMLElement) {
   // ==================== Tap + Hold-to-Talk Record Gesture ====================
 
   root.addEventListener("pointerdown", (ev) => {
-    const btn = (ev.target as HTMLElement).closest("[data-record-btn]");
+    const target = ev.target as HTMLElement;
+    const pane = target.closest<HTMLElement>("[data-split-pane]");
+    if (pane && !target.closest("button")) {
+      // Unlock iOS Safari AudioContext synchronously inside pointerdown on the tapped pane
+      controller.unlockAudio();
+      paneDownPos = { x: ev.clientX, y: ev.clientY };
+      return;
+    }
+
+    const btn = target.closest("[data-record-btn]");
     if (!btn) return;
     ev.preventDefault();
     pointerActive = true;
@@ -650,6 +694,19 @@ export function mountApp(root: HTMLElement) {
     if (delTrBtn) {
       const ids = translatePackIds(delTrBtn.dataset.deleteTrLang!);
       void controller.deletePacks([ids.lang, ids.in, ids.out]);
+      return;
+    }
+
+    const splitPane = target.closest<HTMLElement>("[data-split-pane]");
+    if (splitPane && !target.closest("button")) {
+      const moved =
+        paneDownPos &&
+        (Math.abs(ev.clientX - paneDownPos.x) > 12 || Math.abs(ev.clientY - paneDownPos.y) > 12);
+      paneDownPos = null;
+      if (!moved) {
+        const side = splitPane.dataset.splitPane as "A" | "B";
+        void controller.tapPaneToSpeak(side);
+      }
       return;
     }
 

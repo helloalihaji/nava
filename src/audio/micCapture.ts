@@ -94,6 +94,11 @@ export class MicCapture {
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AudioCtx();
       this.workletRegistered = false;
+      this.ctx.addEventListener("statechange", () => {
+        if (this.active && this.ctx && this.ctx.state !== "running" && this.ctx.state !== "closed") {
+          void this.ctx.resume().catch(() => {});
+        }
+      });
     }
     if (this.ctx.state === "suspended") {
       void this.ctx.resume();
