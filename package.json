@@ -1,0 +1,16 @@
+{
+  "name": "nava-voice-translator",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Nava — 100% offline live face-to-face voice conversation translator PWA powered by tinyasr, tinylid, and tinytranslate WebAssembly.",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}
