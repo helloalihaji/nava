@@ -22,10 +22,15 @@ const wasmBytesCache = new Map<string, Promise<ArrayBuffer>>();
 function fetchWasmFile(filename: string): Promise<ArrayBuffer> {
   const existing = wasmBytesCache.get(filename);
   if (existing) return existing;
-  const p = fetch(`./wasm/${filename}`).then((r) => {
-    if (!r.ok) throw new Error(`Failed to fetch ./wasm/${filename} (${r.status})`);
-    return r.arrayBuffer();
-  });
+  const p = fetch(`./wasm/${filename}`)
+    .then((r) => {
+      if (!r.ok) throw new Error(`Failed to fetch ./wasm/${filename} (${r.status})`);
+      return r.arrayBuffer();
+    })
+    .catch((err) => {
+      wasmBytesCache.delete(filename);
+      throw err;
+    });
   wasmBytesCache.set(filename, p);
   return p;
 }

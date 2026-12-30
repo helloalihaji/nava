@@ -61,6 +61,7 @@ let activeModelPtr = 0;
 let activeModelLangs: string[] = [];
 let sessionPtr = 0;
 let sessionTurnId = -1;
+let highestTurnId = -1;
 
 function putBytes(bytes: Uint8Array): [number, number] {
   const ptr = ex!.tinyasr_alloc(bytes.length);
@@ -184,11 +185,14 @@ function parseEvents(jsonPtr: number): AsrEvent[] {
 
 function finishSession(): AsrEvent[] {
   if (!sessionPtr) return [];
-  const ev = parseEvents(ex!.tinyasr_session_finish(sessionPtr));
-  ex!.tinyasr_session_free(sessionPtr);
+  const s = sessionPtr;
   sessionPtr = 0;
   sessionTurnId = -1;
-  return ev;
+  try {
+    return parseEvents(ex!.tinyasr_session_finish(s));
+  } finally {
+    ex!.tinyasr_session_free(s);
+  }
 }
 
 self.onmessage = async (ev: MessageEvent) => {
@@ -212,12 +216,31 @@ self.onmessage = async (ev: MessageEvent) => {
       unloadActiveModel();
       self.postMessage({ type: "modelUnloaded" });
     } else if (m.type === "start") {
+      const tid = typeof m.turnId === "number" ? m.turnId : -1;
+      if (tid >= 0 && tid < highestTurnId) {
+        self.postMessage({
+          type: "started",
+          reqId: m.reqId,
+          lang: m.lang,
+          file: activeFile,
+          turnId: tid,
+          stale: true,
+        });
+        return;
+      }
+      if (tid > highestTurnId) highestTurnId = tid;
       if (m.buf && m.file !== activeFile) {
         loadSingleModel(m.file, m.buf);
       }
       startSession(m.lang);
-      sessionTurnId = m.turnId ?? -1;
-      self.postMessage({ type: "started", lang: m.lang, file: activeFile, turnId: m.turnId });
+      sessionTurnId = tid;
+      self.postMessage({
+        type: "started",
+        reqId: m.reqId,
+        lang: m.lang,
+        file: activeFile,
+        turnId: tid,
+      });
     } else if (m.type === "audio") {
       if (!sessionPtr || (m.turnId !== undefined && m.turnId !== sessionTurnId)) return;
       const pcm = m.pcm as Float32Array;
@@ -228,12 +251,27 @@ self.onmessage = async (ev: MessageEvent) => {
         self.postMessage({ type: "events", turnId: m.turnId, events });
       }
     } else if (m.type === "replay") {
-      // Language switched mid-turn (or at final LID check): optionally swap model, replay audio chunks
+      const tid = typeof m.turnId === "number" ? m.turnId : -1;
+      // Guard against stale async replay arriving after a newer turn already started!
+      if (tid >= 0 && tid < highestTurnId) {
+        self.postMessage({
+          type: "replayed",
+          reqId: m.reqId,
+          turnId: tid,
+          lang: m.lang,
+          file: activeFile,
+          finished: Boolean(m.finish),
+          stale: true,
+          events: [],
+        });
+        return;
+      }
+      if (tid > highestTurnId) highestTurnId = tid;
       if (m.buf && m.file !== activeFile) {
         loadSingleModel(m.file, m.buf);
       }
       startSession(m.lang);
-      sessionTurnId = m.turnId ?? -1;
+      sessionTurnId = tid;
       const collected: AsrEvent[] = [];
       for (const chunk of m.chunks as Float32Array[]) {
         const chunkEvents = withPcm(chunk, (ptr) =>
@@ -245,10 +283,11 @@ self.onmessage = async (ev: MessageEvent) => {
         collected.push(...finishSession());
       }
       self.postMessage({
-        type: "events",
-        turnId: m.turnId,
-        reset: true,
+        type: "replayed",
+        reqId: m.reqId,
+        turnId: tid,
         lang: m.lang,
+        file: activeFile,
         finished: Boolean(m.finish),
         events: collected,
       });
@@ -260,7 +299,8 @@ self.onmessage = async (ev: MessageEvent) => {
         events,
       });
     } else if (m.type === "stop") {
-      const events = finishSession();
+      const events =
+        m.turnId === undefined || m.turnId >= sessionTurnId ? finishSession() : [];
       self.postMessage({ type: "stopped", turnId: m.turnId, events });
     }
   } catch (err) {

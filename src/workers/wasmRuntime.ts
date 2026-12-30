@@ -81,6 +81,9 @@ export async function instantiateEngine(
       let runTask: ((task: number, ctx: number, i: number) => void) | null = null;
 
       const parallel_for = (n: number, task: number, ctx: number) => {
+        if (Atomics.load(ctl, 6) !== 0) {
+          throw new Error(`${name}: helper thread previously crashed`);
+        }
         ctl[1] = n;
         ctl[4] = task;
         ctl[5] = ctx;
@@ -88,13 +91,18 @@ export async function instantiateEngine(
         Atomics.store(ctl, 3, 0);
         Atomics.add(ctl, 0, 1);
         Atomics.notify(ctl, 0);
-        for (;;) {
-          const i = Atomics.add(ctl, 2, 1);
-          if (i >= n) break;
-          runTask!(task, ctx, i);
-        }
-        for (let k = 0, done: number; (done = Atomics.load(ctl, 3)) < helperCount; k++) {
-          if (k > SPIN) Atomics.wait(ctl, 3, done, 1);
+        try {
+          for (;;) {
+            const i = Atomics.add(ctl, 2, 1);
+            if (i >= n) break;
+            runTask!(task, ctx, i);
+          }
+        } finally {
+          // Always wait for helpers to finish referencing ctx before unwinding; break if a helper faulted
+          for (let k = 0, done: number; (done = Atomics.load(ctl, 3)) < helperCount; k++) {
+            if (Atomics.load(ctl, 6) !== 0) break;
+            if (k > SPIN) Atomics.wait(ctl, 3, done, 2);
+          }
         }
       };
 
@@ -146,9 +154,14 @@ export async function instantiateEngine(
 
       helperCount = helpers.length;
       for (const w of helpers) {
-        w.onerror = null;
-        w.onmessageerror = null;
         w.onmessage = null;
+        w.onmessageerror = null;
+        // If a helper dies later (e.g., iOS Safari memory eviction), wake parallel_for instead of deadlocking
+        w.onerror = () => {
+          Atomics.store(ctl, 6, 1);
+          Atomics.add(ctl, 3, 1);
+          Atomics.notify(ctl, 3);
+        };
       }
 
       const u8 = () => new Uint8Array(memory.buffer);
@@ -162,7 +175,7 @@ export async function instantiateEngine(
           if (!ptr) return "";
           const m = u8();
           let end = ptr;
-          while (m[end] !== 0) end++;
+          while (end < m.length && m[end] !== 0) end++;
           // Copy slice because TextDecoder rejects SharedArrayBuffer views directly
           return textDecoder.decode(m.slice(ptr, end));
         },
@@ -195,7 +208,7 @@ export async function instantiateEngine(
       if (!ptr) return "";
       const m = u8();
       let end = ptr;
-      while (m[end] !== 0) end++;
+      while (end < m.length && m[end] !== 0) end++;
       return textDecoder.decode(m.slice(ptr, end));
     },
     terminateHelpers() {},

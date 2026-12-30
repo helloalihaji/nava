@@ -49,7 +49,6 @@ export interface AppState {
   downloads: Record<string, DownloadProgress>;
   bulkDownload: BulkDownloadState | null;
   online: boolean;
-  ttsMutedMic: boolean;
 }
 
 export function wordsToText(words: AsrWord[]): string {

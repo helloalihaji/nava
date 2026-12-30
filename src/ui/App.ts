@@ -176,6 +176,7 @@ function renderSplitView(state: AppState): string {
           <button class="pack-btn" data-action="toggle-split" type="button">Exit</button>
         </div>
       </div>
+      ${state.errorText ? `<div class="split-error-bar">${esc(state.errorText)}</div>` : ""}
 
       <section
         class="split-pane bottom ${activeA ? "is-speaking" : ""}"
@@ -206,12 +207,15 @@ export function mountApp(root: HTMLElement) {
   let prevState: AppState | null = null;
   let autoScroll = true;
 
-  // Tap + Hold-to-Talk gesture state
+  // Tap + Hold-to-Talk & touch-preservation gesture state
   let holdTimer: ReturnType<typeof setTimeout> | null = null;
   let holdTriggered = false;
   let downWhileListening = false;
   let pointerActive = false;
-  let paneDownPos: { x: number; y: number } | null = null;
+  let recordPointerId: number | null = null;
+  let activeTouchIds = new Set<number>();
+  let deferredFullRender = false;
+  let paneDown: { pointerId: number; x: number; y: number } | null = null;
 
   const updateVolumeRing = (state: AppState) => {
     const ring = root.querySelector<HTMLElement>("[data-vol-ring]");
@@ -269,14 +273,10 @@ export function mountApp(root: HTMLElement) {
           latest.targetLang === state.langA
             ? latest.translation || (latest.isTranslating ? "…" : "")
             : `${latest.transcript}${latest.partialTail ? " " + latest.partialTail : ""}`;
-        if (textB) {
-          heroB.classList.remove("placeholder");
-          heroB.textContent = textB;
-        }
-        if (textA) {
-          heroA.classList.remove("placeholder");
-          heroA.textContent = textA;
-        }
+        heroB.classList.toggle("placeholder", !textB);
+        heroB.textContent = textB || `Speak ${getLang(state.langB).name}…`;
+        heroA.classList.toggle("placeholder", !textA);
+        heroA.textContent = textA || `Speak ${getLang(state.langA).name}…`;
         if (subB) subB.textContent = latest.targetLang === state.langB ? latest.transcript : latest.translation;
         if (subA) subA.textContent = latest.targetLang === state.langA ? latest.transcript : latest.translation;
       }
@@ -284,14 +284,7 @@ export function mountApp(root: HTMLElement) {
   };
 
   const render = (state: AppState, force = false) => {
-    // Never tear down the touched [data-record-btn] on iOS Safari while finger is held down!
-    if (pointerActive && !force) {
-      prevState = state;
-      patchWhileHolding(state);
-      return;
-    }
-
-    // Fast path: when ONLY audioLevel changed (25 Hz during speech), update volume ring without touching DOM!
+    // 1. Fast path FIRST: when ONLY audioLevel changed (25 Hz during speech), update volume ring without touching DOM!
     if (
       !force &&
       prevState &&
@@ -316,6 +309,16 @@ export function mountApp(root: HTMLElement) {
       updateVolumeRing(state);
       return;
     }
+
+    // 2. Never tear down DOM via root.innerHTML while ANY finger is actively pressing a button or split pane
+    //    (prevents iOS Safari from firing pointercancel on Hold-to-Talk or swallowing click on Split Panes!).
+    if ((pointerActive || activeTouchIds.size > 0) && !force) {
+      prevState = state;
+      deferredFullRender = true;
+      patchWhileHolding(state);
+      return;
+    }
+    deferredFullRender = false;
 
     const prevThread = root.querySelector<HTMLElement>("[data-thread]");
     const prevSheetBody = root.querySelector<HTMLElement>(".sheet-body");
@@ -530,22 +533,48 @@ export function mountApp(root: HTMLElement) {
     }
   };
 
-  // ==================== Tap + Hold-to-Talk Record Gesture ====================
+  // ==================== Tap + Hold-to-Talk & Touch-Safe Gesture Handling ====================
+
+  const resetAllPointers = () => {
+    activeTouchIds.clear();
+    paneDown = null;
+    if (holdTimer) {
+      clearTimeout(holdTimer);
+      holdTimer = null;
+    }
+    if (pointerActive) {
+      const wasHold = holdTriggered;
+      pointerActive = false;
+      recordPointerId = null;
+      holdTriggered = false;
+      if (wasHold) void controller.stopListening();
+    }
+    if (deferredFullRender) {
+      deferredFullRender = false;
+      render(controller.getState(), true);
+    }
+  };
 
   root.addEventListener("pointerdown", (ev) => {
     const target = ev.target as HTMLElement;
+    activeTouchIds.add(ev.pointerId);
+
     const pane = target.closest<HTMLElement>("[data-split-pane]");
     if (pane && !target.closest("button")) {
-      // Unlock iOS Safari AudioContext synchronously inside pointerdown on the tapped pane
       controller.unlockAudio();
-      paneDownPos = { x: ev.clientX, y: ev.clientY };
+      paneDown = { pointerId: ev.pointerId, x: ev.clientX, y: ev.clientY };
       return;
+    }
+
+    if (target.closest("[data-override], [data-action='swap-langs']")) {
+      controller.unlockAudio();
     }
 
     const btn = target.closest("[data-record-btn]");
     if (!btn) return;
     ev.preventDefault();
     pointerActive = true;
+    recordPointerId = ev.pointerId;
     holdTriggered = false;
 
     // Critical for iOS Safari: unlock AudioContext synchronously inside pointerdown
@@ -564,25 +593,53 @@ export function mountApp(root: HTMLElement) {
     }
   });
 
-  const endRecordGesture = () => {
-    if (!pointerActive) return;
-    pointerActive = false;
-    if (holdTimer) {
-      clearTimeout(holdTimer);
-      holdTimer = null;
+  const handlePointerEnd = (ev: PointerEvent) => {
+    activeTouchIds.delete(ev.pointerId);
+
+    if (paneDown && paneDown.pointerId === ev.pointerId) {
+      // Keep paneDown briefly for the click event on the same tick, clear on next tick
+      const ref = paneDown;
+      setTimeout(() => {
+        if (paneDown === ref) paneDown = null;
+      }, 0);
     }
-    if (downWhileListening) {
-      void controller.stopListening();
-    } else if (holdTriggered) {
-      void controller.stopListening();
-    } else {
-      void controller.startListening(false);
+
+    if (pointerActive && (recordPointerId === null || ev.pointerId === recordPointerId)) {
+      pointerActive = false;
+      recordPointerId = null;
+      if (holdTimer) {
+        clearTimeout(holdTimer);
+        holdTimer = null;
+      }
+      if (downWhileListening) {
+        void controller.stopListening();
+      } else if (holdTriggered) {
+        void controller.stopListening();
+      } else {
+        void controller.startListening(false);
+      }
+      deferredFullRender = false;
+      render(controller.getState(), true);
+      return;
     }
-    render(controller.getState(), true);
+
+    // Flush any deferred render once touch lifts (scheduled after click fires)
+    if (activeTouchIds.size === 0 && deferredFullRender) {
+      setTimeout(() => {
+        if (activeTouchIds.size === 0 && !pointerActive && deferredFullRender) {
+          deferredFullRender = false;
+          render(controller.getState(), true);
+        }
+      }, 0);
+    }
   };
 
-  window.addEventListener("pointerup", endRecordGesture);
-  window.addEventListener("pointercancel", endRecordGesture);
+  window.addEventListener("pointerup", handlePointerEnd);
+  window.addEventListener("pointercancel", handlePointerEnd);
+  window.addEventListener("blur", resetAllPointers);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) resetAllPointers();
+  });
 
   // ==================== Click & Form Delegation ====================
 
@@ -651,7 +708,7 @@ export function mountApp(root: HTMLElement) {
         if (copiedTimer) clearTimeout(copiedTimer);
         copiedTimer = setTimeout(() => {
           copiedId = null;
-          render(controller.getState(), true);
+          render(controller.getState(), false);
         }, 1400);
         render(controller.getState(), true);
       }
@@ -700,9 +757,10 @@ export function mountApp(root: HTMLElement) {
     const splitPane = target.closest<HTMLElement>("[data-split-pane]");
     if (splitPane && !target.closest("button")) {
       const moved =
-        paneDownPos &&
-        (Math.abs(ev.clientX - paneDownPos.x) > 12 || Math.abs(ev.clientY - paneDownPos.y) > 12);
-      paneDownPos = null;
+        paneDown &&
+        ev.detail > 0 &&
+        (Math.abs(ev.clientX - paneDown.x) > 18 || Math.abs(ev.clientY - paneDown.y) > 18);
+      paneDown = null;
       if (!moved) {
         const side = splitPane.dataset.splitPane as "A" | "B";
         void controller.tapPaneToSpeak(side);
@@ -751,7 +809,7 @@ export function mountApp(root: HTMLElement) {
     const k = voiceKey(st);
     if (k !== lastVoiceKey) {
       lastVoiceKey = k;
-      render(st, true);
+      render(st, false);
     }
   });
   lastVoiceKey = voiceKey(controller.getState());

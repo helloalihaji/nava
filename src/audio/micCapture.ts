@@ -1,6 +1,9 @@
-// 16 kHz mono Float32 microphone capture pipeline with iOS Safari AudioContext gesture unlock,
-// AudioWorklet resampling (3-tap anti-alias + linear interpolation), ScriptProcessor fallback,
-// and real-time RMS volume metering.
+// 16 kHz mono Float32 microphone capture pipeline hardened for iOS Safari / Mobile WebKit:
+// - Unlocks & resumes AudioContext from BOTH "suspended" and iOS-specific "interrupted" states
+// - Connects AudioWorkletNode through a 0-gain sink so WebKit never suspends/GCs the processor
+// - Cleanly stops each AudioWorkletProcessor (returning false) & closes its MessagePort on teardown
+// - Uses a monotonic generation counter so cancelled/overlapping starts never leak dual streams
+// - Monitors MediaStreamTrack "ended" so dead tracks never show a fake listening state
 
 export interface MicChunkInfo {
   pcm: Float32Array;
@@ -10,8 +13,14 @@ export interface MicChunkInfo {
 
 export interface MicCallbacks {
   onChunk: (info: MicChunkInfo) => void;
-  onStatus?: (msg: string) => void;
   onError?: (err: Error) => void;
+}
+
+export class MicAbortedError extends Error {
+  constructor() {
+    super("Microphone start aborted");
+    this.name = "MicAbortedError";
+  }
 }
 
 const WORKLET_PROCESSOR_SRC = `
@@ -23,8 +32,13 @@ class NavaResampler extends AudioWorkletProcessor {
     this.prevRaw = 0;
     this.prevFilt = 0;
     this.out = [];
+    this.stopped = false;
+    this.port.onmessage = (ev) => {
+      if (ev.data && ev.data.type === "stop") this.stopped = true;
+    };
   }
   process(inputs) {
+    if (this.stopped) return false;
     const ch = inputs[0] && inputs[0][0];
     if (!ch || ch.length === 0) return true;
     const r = this.ratio;
@@ -67,8 +81,7 @@ function computeLevels(pcm: Float32Array): { rms: number; peak: number } {
     const av = Math.abs(v);
     if (av > peak) peak = av;
   }
-  const rms = Math.sqrt(sumSq / (pcm.length || 1));
-  return { rms, peak };
+  return { rms: Math.sqrt(sumSq / (pcm.length || 1)), peak };
 }
 
 export class MicCapture {
@@ -76,16 +89,15 @@ export class MicCapture {
   private stream: MediaStream | null = null;
   private source: MediaStreamAudioSourceNode | null = null;
   private node: AudioNode | null = null;
+  private silentGain: GainNode | null = null;
   private active = false;
-  private rawMode = true;
-  private heardSamples = 0;
-  private maxPeak = 0;
+  private gen = 0;
   private callbacks: MicCallbacks | null = null;
   private workletRegistered = false;
 
   /**
-   * Call synchronously inside the user's pointerdown / click gesture
-   * so iOS Safari unlocks Web Audio cleanly before any await.
+   * Call synchronously inside pointerdown / click so iOS Safari unlocks Web Audio
+   * from BOTH "suspended" and iOS-specific "interrupted" states.
    */
   unlockAudioContext(): AudioContext {
     if (!this.ctx || this.ctx.state === "closed") {
@@ -100,72 +112,100 @@ export class MicCapture {
         }
       });
     }
-    if (this.ctx.state === "suspended") {
-      void this.ctx.resume();
+    // Note: iOS Safari has a 4th AudioContextState: "interrupted" — checking !== "running" covers both!
+    if (this.ctx.state !== "running") {
+      void this.ctx.resume().catch(() => {});
     }
     return this.ctx;
   }
 
   async start(callbacks: MicCallbacks): Promise<void> {
     this.stop();
+    const myGen = ++this.gen;
     this.callbacks = callbacks;
     this.active = true;
-    this.rawMode = true;
-    this.heardSamples = 0;
-    this.maxPeak = 0;
 
     const ctx = this.unlockAudioContext();
-    await this.openStream(ctx, true);
+    await this.openStream(ctx, myGen);
   }
 
-  private async openStream(ctx: AudioContext, raw: boolean): Promise<void> {
+  private isStale(myGen: number): boolean {
+    return !this.active || myGen !== this.gen;
+  }
+
+  private async openStream(ctx: AudioContext, myGen: number): Promise<void> {
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error("Microphone capture is not supported in this browser (HTTPS required).");
     }
 
-    const constraints: MediaStreamConstraints = {
-      audio: raw
-        ? {
-            channelCount: 1,
-            echoCancellation: false,
-            noiseSuppression: false,
-            autoGainControl: false,
-          }
-        : { channelCount: 1 },
-    };
+    // Request clean mono audio inside the user gesture (with single fallback if constraints fail).
+    // Never reopen getUserMedia() asynchronously later outside a gesture (breaks iOS AVAudioSession).
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: true,
+        },
+      });
+    } catch (primaryErr) {
+      if (this.isStale(myGen)) throw new MicAbortedError();
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } catch {
+        throw primaryErr;
+      }
+    }
 
-    const stream = await navigator.mediaDevices.getUserMedia(constraints);
-    if (!this.active) {
+    if (this.isStale(myGen)) {
       stream.getTracks().forEach((t) => t.stop());
-      return;
+      throw new MicAbortedError();
+    }
+
+    // Resume from "suspended" OR iOS "interrupted"
+    if (ctx.state !== "running") {
+      try {
+        await ctx.resume();
+      } catch {
+        // Recreate AudioContext if stuck permanently in an interrupted/broken state
+        try {
+          await ctx.close();
+        } catch {
+          // ignore
+        }
+        this.ctx = null;
+        this.workletRegistered = false;
+        ctx = this.unlockAudioContext();
+        if (ctx.state !== "running") await ctx.resume();
+      }
+    }
+
+    if (this.isStale(myGen)) {
+      stream.getTracks().forEach((t) => t.stop());
+      throw new MicAbortedError();
     }
 
     this.stream = stream;
-    if (ctx.state === "suspended") {
-      await ctx.resume();
+    const track = stream.getAudioTracks()[0];
+    if (track) {
+      track.addEventListener("ended", () => {
+        if (!this.isStale(myGen)) {
+          this.callbacks?.onError?.(new Error("Microphone stream was interrupted by the system."));
+        }
+      });
     }
 
     const source = ctx.createMediaStreamSource(stream);
+    const silentGain = ctx.createGain();
+    silentGain.gain.value = 0;
     this.source = source;
+    this.silentGain = silentGain;
 
     const handlePcm = (pcm: Float32Array) => {
-      if (!this.active || !this.callbacks) return;
+      if (this.isStale(myGen) || !this.callbacks) return;
       const { rms, peak } = computeLevels(pcm);
-      if (peak > this.maxPeak) this.maxPeak = peak;
-      this.heardSamples += pcm.length;
-
-      // Some mobile/desktop mic drivers emit pure zeros when browser audio processing is disabled.
-      // After 2 seconds of near-zero audio in raw mode, seamlessly reopen with default processing.
-      if (this.heardSamples >= 32_000 && this.maxPeak < 0.0008 && this.rawMode) {
-        this.rawMode = false;
-        this.heardSamples = 0;
-        this.teardownNodes();
-        this.openStream(ctx, false).catch((err) => {
-          this.callbacks?.onError?.(err instanceof Error ? err : new Error(String(err)));
-        });
-        return;
-      }
-
       this.callbacks.onChunk({ pcm, rms, peak });
     };
 
@@ -182,12 +222,20 @@ export class MicCapture {
             URL.revokeObjectURL(blobUrl);
           }
         }
+        if (this.isStale(myGen)) {
+          this.teardownNodes();
+          throw new MicAbortedError();
+        }
         const workletNode = new AudioWorkletNode(ctx, "nava-resampler");
         workletNode.port.onmessage = (ev: MessageEvent<Float32Array>) => handlePcm(ev.data);
+        // Connect through 0-gain sink to destination so WebKit never suspends/GCs the worklet
         source.connect(workletNode);
+        workletNode.connect(silentGain);
+        silentGain.connect(ctx.destination);
         this.node = workletNode;
         return;
-      } catch {
+      } catch (err) {
+        if (err instanceof MicAbortedError) throw err;
         // Fall through to ScriptProcessor fallback
       }
     }
@@ -199,10 +247,9 @@ export class MicCapture {
     let prevFilt = 0;
     const acc: number[] = [];
     const sp = ctx.createScriptProcessor(2048, 1, 1);
-    const silentGain = ctx.createGain();
-    silentGain.gain.value = 0;
 
     sp.onaudioprocess = (ev) => {
+      if (this.isStale(myGen)) return;
       const ch = ev.inputBuffer.getChannelData(0);
       const n = ch.length;
       const x = new Float32Array(n);
@@ -237,14 +284,29 @@ export class MicCapture {
   }
 
   private teardownNodes() {
+    if (this.node) {
+      if (typeof AudioWorkletNode !== "undefined" && this.node instanceof AudioWorkletNode) {
+        try {
+          this.node.port.postMessage({ type: "stop" });
+          this.node.port.onmessage = null;
+          this.node.port.close();
+        } catch {
+          // ignore
+        }
+      } else if ("onaudioprocess" in this.node) {
+        (this.node as ScriptProcessorNode).onaudioprocess = null;
+      }
+    }
     try {
       this.source?.disconnect();
       this.node?.disconnect();
+      this.silentGain?.disconnect();
     } catch {
       // ignore
     }
     this.source = null;
     this.node = null;
+    this.silentGain = null;
     if (this.stream) {
       this.stream.getTracks().forEach((t) => t.stop());
       this.stream = null;
@@ -252,6 +314,7 @@ export class MicCapture {
   }
 
   stop() {
+    this.gen++;
     this.active = false;
     this.callbacks = null;
     this.teardownNodes();

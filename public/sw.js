@@ -4,7 +4,7 @@
 //    also works on static hosts like GitHub Pages that don't support custom HTTP headers.
 // 3. Passes cross-origin model downloads straight through to our OPFS/IndexedDB packStore.
 
-const CACHE_NAME = "nava-shell-v3";
+const CACHE_NAME = "nava-shell-v4";
 
 const PRECACHE_URLS = [
   "./",
@@ -103,8 +103,12 @@ self.addEventListener("fetch", (event) => {
       fetch(req)
         .then((res) => {
           if (res.ok) {
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then((c) => c.put("./index.html", copy));
+            const copy1 = res.clone();
+            const copy2 = res.clone();
+            caches.open(CACHE_NAME).then((c) => {
+              c.put("./index.html", copy1);
+              c.put("./", copy2);
+            });
           }
           return withIsolationHeaders(res);
         })

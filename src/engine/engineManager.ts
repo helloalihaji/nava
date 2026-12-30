@@ -80,6 +80,7 @@ export class EngineManager {
   private loadedAsrFile: string | null = null;
   private coreLoaded = false;
   private loadedTrLangs = new Set<string>();
+  private trSetupChain: Promise<void> = Promise.resolve();
 
   runtimeInfo: RuntimeInfo;
 
@@ -101,6 +102,51 @@ export class EngineManager {
     this.asrEventListener = fn;
   }
 
+  private handleAsrCrash(err: Error) {
+    try {
+      this.asrWorker?.terminate();
+    } catch {
+      // ignore
+    }
+    this.asrWorker = null;
+    this.asrReadyPromise = null;
+    this.loadedAsrFile = null;
+    this.runtimeInfo.activeAsrModel = null;
+    for (const [, p] of this.asrPending) p.reject(err);
+    this.asrPending.clear();
+    for (const [, w] of this.turnFinishWaiters) w([]);
+    this.turnFinishWaiters.clear();
+  }
+
+  private handleLidCrash(err: Error) {
+    try {
+      this.lidWorker?.terminate();
+    } catch {
+      // ignore
+    }
+    this.lidWorker = null;
+    this.lidReadyPromise = null;
+    this.runtimeInfo.lidReady = false;
+    for (const [, p] of this.lidPending) p.reject(err);
+    this.lidPending.clear();
+  }
+
+  private handleTranslateCrash(err: Error) {
+    try {
+      this.trWorker?.terminate();
+    } catch {
+      // ignore
+    }
+    this.trWorker = null;
+    this.trReadyPromise = null;
+    this.coreLoaded = false;
+    this.loadedTrLangs.clear();
+    for (const [, p] of this.trPending) p.reject(err);
+    this.trPending.clear();
+    for (const [, cb] of this.trStreamCallbacks) cb.reject(err);
+    this.trStreamCallbacks.clear();
+  }
+
   /** Boot tinyasr worker (requires silero_vad.onnx.gz cached) */
   async ensureAsrWorker(): Promise<void> {
     if (this.asrReadyPromise) return this.asrReadyPromise;
@@ -117,15 +163,23 @@ export class EngineManager {
       this.asrWorker = worker;
 
       await new Promise<void>((resolve, reject) => {
-        worker.onerror = (e) => reject(new Error(e.message || "ASR worker crashed"));
+        let booted = false;
+        worker.onerror = (e) => {
+          const err = new Error(e.message || "ASR worker crashed");
+          this.handleAsrCrash(err);
+          if (!booted) reject(err);
+        };
         worker.onmessage = (ev: MessageEvent) => {
           const m = ev.data;
           if (m.type === "ready") {
+            booted = true;
             this.runtimeInfo.asrThreads = m.threads;
             resolve();
-          } else if (m.type === "modelLoaded") {
-            this.loadedAsrFile = m.file;
-            this.runtimeInfo.activeAsrModel = m.file;
+          } else if (m.type === "modelLoaded" || m.type === "started" || m.type === "replayed") {
+            if (m.file && !m.stale) {
+              this.loadedAsrFile = m.file;
+              this.runtimeInfo.activeAsrModel = m.file;
+            }
             const p = this.asrPending.get(m.reqId);
             if (p) {
               this.asrPending.delete(m.reqId);
@@ -201,10 +255,16 @@ export class EngineManager {
       this.lidWorker = worker;
 
       await new Promise<void>((resolve, reject) => {
-        worker.onerror = (e) => reject(new Error(e.message || "LID worker crashed"));
+        let booted = false;
+        worker.onerror = (e) => {
+          const err = new Error(e.message || "LID worker crashed");
+          this.handleLidCrash(err);
+          if (!booted) reject(err);
+        };
         worker.onmessage = (ev: MessageEvent) => {
           const m = ev.data;
           if (m.type === "ready") {
+            booted = true;
             this.runtimeInfo.lidReady = true;
             this.runtimeInfo.hasVadInLid = Boolean(m.hasVad);
             resolve();
@@ -248,10 +308,16 @@ export class EngineManager {
       this.trWorker = worker;
 
       await new Promise<void>((resolve, reject) => {
-        worker.onerror = (e) => reject(new Error(e.message || "Translate worker crashed"));
+        let booted = false;
+        worker.onerror = (e) => {
+          const err = new Error(e.message || "Translate worker crashed");
+          this.handleTranslateCrash(err);
+          if (!booted) reject(err);
+        };
         worker.onmessage = (ev: MessageEvent) => {
           const m = ev.data;
           if (m.type === "ready") {
+            booted = true;
             this.runtimeInfo.translateThreads = m.threads;
             resolve();
           } else if (m.type === "coreLoaded" || m.type === "packLoaded") {
@@ -311,8 +377,14 @@ export class EngineManager {
     });
   }
 
-  /** Loads tinytranslate core + language packs for [langA, langB] and evicts unused pairs */
+  /** Loads tinytranslate core + language packs for [langA, langB], serialized so concurrent calls never clash */
   async ensureTranslatePair(langA: string, langB: string): Promise<void> {
+    const run = this.trSetupChain.then(() => this.doEnsureTranslatePair(langA, langB));
+    this.trSetupChain = run.catch(() => {});
+    return run;
+  }
+
+  private async doEnsureTranslatePair(langA: string, langB: string): Promise<void> {
     await this.ensureTranslateWorker();
 
     if (!this.coreLoaded) {
@@ -371,7 +443,23 @@ export class EngineManager {
   async startAsrTurn(file: string, langCode: string, turnId: number): Promise<void> {
     await this.ensureAsrModel(file);
     const asrLang = getLang(langCode).asrCode;
-    this.asrWorker!.postMessage({ type: "start", file, lang: asrLang, turnId });
+    const reqId = ++this.asrReqSeq;
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.asrPending.delete(reqId)) reject(new Error("ASR session start timed out"));
+      }, 8000);
+      this.asrPending.set(reqId, {
+        resolve: () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+      this.asrWorker!.postMessage({ type: "start", reqId, file, lang: asrLang, turnId });
+    });
   }
 
   pushAudio(pcm: Float32Array, turnId: number) {
@@ -380,14 +468,14 @@ export class EngineManager {
     this.asrWorker.postMessage({ type: "audio", pcm: copy, turnId }, [copy.buffer]);
   }
 
-  /** Swap model if needed and replay buffered audio chunks into a new language session */
+  /** Swap model if needed, replay buffered chunks, and await exact worker confirmation + events */
   async replayAsrTurn(
     file: string,
     langCode: string,
     chunks: Float32Array[],
     turnId: number,
     finish: boolean
-  ): Promise<void> {
+  ): Promise<{ events: AsrEvent[]; stale?: boolean }> {
     await this.ensureAsrWorker();
     const asrLang = getLang(langCode).asrCode;
     const cloned = chunks.map((c) => c.slice());
@@ -397,14 +485,29 @@ export class EngineManager {
     if (file !== this.loadedAsrFile) {
       buf = await packStore.readDecompressed(asrPackId(file));
       transfers.push(buf);
-      this.loadedAsrFile = file;
-      this.runtimeInfo.activeAsrModel = file;
     }
 
-    this.asrWorker!.postMessage(
-      { type: "replay", file, lang: asrLang, chunks: cloned, turnId, finish, buf },
-      transfers
-    );
+    const reqId = ++this.asrReqSeq;
+    return new Promise<{ events: AsrEvent[]; stale?: boolean }>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.asrPending.delete(reqId)) reject(new Error("ASR replay timed out"));
+      }, 12_000);
+      this.asrPending.set(reqId, {
+        resolve: (res) => {
+          clearTimeout(timer);
+          const r = res as { events?: AsrEvent[]; stale?: boolean };
+          resolve({ events: r.events || [], stale: r.stale });
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+      this.asrWorker!.postMessage(
+        { type: "replay", reqId, file, lang: asrLang, chunks: cloned, turnId, finish, buf },
+        transfers
+      );
+    });
   }
 
   finishAsrTurn(turnId: number): Promise<AsrEvent[]> {
@@ -440,9 +543,18 @@ export class EngineManager {
     const id = ++this.lidReqSeq;
     const copy = pcm.slice();
     return new Promise<LidResult>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.lidPending.delete(id)) reject(new Error("Language ID timed out"));
+      }, 5000);
       this.lidPending.set(id, {
-        resolve: (v) => resolve(v as LidResult),
-        reject,
+        resolve: (v) => {
+          clearTimeout(timer);
+          resolve(v as LidResult);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
       });
       this.lidWorker!.postMessage(
         {
@@ -470,10 +582,19 @@ export class EngineManager {
     await this.ensureTranslatePair(src, tgt);
     const id = ++this.trReqSeq;
     return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.trStreamCallbacks.delete(id)) reject(new Error("Translation timed out"));
+      }, 25_000);
       this.trStreamCallbacks.set(id, {
         onPartial: opts.onPartial,
-        resolve,
-        reject,
+        resolve: (res) => {
+          clearTimeout(timer);
+          resolve(res);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
       });
       this.trWorker!.postMessage({
         type: "translate",

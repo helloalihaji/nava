@@ -562,6 +562,16 @@ button:disabled {
   gap: 6px;
 }
 
+.split-error-bar {
+  flex: none;
+  padding: 6px 14px;
+  font-size: 12px;
+  text-align: center;
+  color: #ff8a87;
+  background: rgba(239, 83, 80, 0.12);
+  border-bottom: 1px solid rgba(239, 83, 80, 0.25);
+}
+
 /* ==================== Bottom Control Dock ==================== */
 
 .dock {

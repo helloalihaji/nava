@@ -100,24 +100,29 @@ function ensurePair(src: string, tgt: string): number {
     activePair = "";
   }
 
-  const a = putBytes(sl);
-  const b = putBytes(si);
-  const c = putBytes(tl);
-  const d = putBytes(to);
-  const errPtr = ex!.tinytranslate_alloc(256);
-  rt!.u8()[errPtr] = 0;
-
+  let a: [number, number] | null = null;
+  let b: [number, number] | null = null;
+  let c: [number, number] | null = null;
+  let d: [number, number] | null = null;
+  let errPtr = 0;
   let tr = 0;
   let errMsg = "";
   try {
+    a = putBytes(sl);
+    b = putBytes(si);
+    c = putBytes(tl);
+    d = putBytes(to);
+    errPtr = ex!.tinytranslate_alloc(256);
+    if (!errPtr) throw new Error("tinytranslate_alloc failed for err buffer");
+    rt!.u8()[errPtr] = 0;
     tr = ex!.tinytranslate_load(corePtr, a[0], a[1], b[0], b[1], c[0], c[1], d[0], d[1], errPtr, 256);
     if (!tr) errMsg = rt!.readCString(errPtr);
   } finally {
-    freeBuf(a);
-    freeBuf(b);
-    freeBuf(c);
-    freeBuf(d);
-    ex!.tinytranslate_dealloc(errPtr, 256);
+    if (a) freeBuf(a);
+    if (b) freeBuf(b);
+    if (c) freeBuf(c);
+    if (d) freeBuf(d);
+    if (errPtr) ex!.tinytranslate_dealloc(errPtr, 256);
   }
 
   if (!tr) throw new Error(errMsg || `Could not load translator for ${key}`);
@@ -133,11 +138,9 @@ function ensurePair(src: string, tgt: string): number {
 
 function retainLanguages(keep: string[]) {
   const keepSet = new Set(keep);
-  for (const code of Object.keys(langBufs)) {
-    if (!keepSet.has(code)) {
-      delete langBufs[code];
-      delete inBufs[code];
-      delete outBufs[code];
+  for (const map of [langBufs, inBufs, outBufs]) {
+    for (const code of Object.keys(map)) {
+      if (!keepSet.has(code)) delete map[code];
     }
   }
   if (activePair) {

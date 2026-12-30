@@ -1,5 +1,8 @@
-// Native Web Speech Synthesis wrapper with safe voice detection per language.
-// Only speaks when a native device voice actually exists for the target language.
+// Native Web Speech Synthesis wrapper hardened for iOS Safari / Mobile WebKit:
+// - Retains a strong reference to the active SpeechSynthesisUtterance so WebKit never GCs it
+// - Watchdog + stalled-queue detector guarantees onEnd ALWAYS fires (never mutes mic forever)
+// - Monotonic speakSeq prevents a previous utterance's delayed onerror from clobbering a new one
+// - cancel() always invokes pending onEnd cleanly so ttsMutedMic can never stay stuck true
 
 import { getLang } from "../registry/languages";
 
@@ -7,6 +10,11 @@ class TtsManager {
   private voices: SpeechSynthesisVoice[] = [];
   private listeners = new Set<() => void>();
   private speaking = false;
+  private speakSeq = 0;
+  private activeUtter: SpeechSynthesisUtterance | null = null;
+  private pendingOnEnd: (() => void) | null = null;
+  private watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+  private startProbeTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor() {
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
@@ -42,7 +50,6 @@ class TtsManager {
     });
     if (matches.length === 0) return null;
 
-    // Prefer local (offline-capable) native voice first!
     const localExact = matches.find(
       (v) => v.localService && v.lang.toLowerCase().replace("_", "-") === bcp47
     );
@@ -60,8 +67,44 @@ class TtsManager {
     return this.speaking;
   }
 
-  cancel() {
+  private clearTimers() {
+    if (this.watchdogTimer !== null) {
+      clearTimeout(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+    if (this.startProbeTimer !== null) {
+      clearTimeout(this.startProbeTimer);
+      this.startProbeTimer = null;
+    }
+  }
+
+  private finishActive(seq: number) {
+    if (seq !== this.speakSeq) return;
+    this.clearTimers();
     this.speaking = false;
+    if (this.activeUtter) {
+      this.activeUtter.onstart = null;
+      this.activeUtter.onend = null;
+      this.activeUtter.onerror = null;
+      this.activeUtter = null;
+    }
+    const cb = this.pendingOnEnd;
+    this.pendingOnEnd = null;
+    cb?.();
+  }
+
+  cancel() {
+    this.speakSeq++;
+    this.clearTimers();
+    this.speaking = false;
+    if (this.activeUtter) {
+      this.activeUtter.onstart = null;
+      this.activeUtter.onend = null;
+      this.activeUtter.onerror = null;
+      this.activeUtter = null;
+    }
+    const cb = this.pendingOnEnd;
+    this.pendingOnEnd = null;
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       try {
         window.speechSynthesis.cancel();
@@ -69,6 +112,7 @@ class TtsManager {
         // ignore
       }
     }
+    cb?.();
   }
 
   speak(
@@ -83,30 +127,58 @@ class TtsManager {
     const voice = this.getVoiceFor(langCode);
     if (!voice) return false;
 
+    const hadActive = this.speaking || window.speechSynthesis.speaking || window.speechSynthesis.pending;
     this.cancel();
+
+    const seq = ++this.speakSeq;
     const utter = new SpeechSynthesisUtterance(clean);
     utter.voice = voice;
     utter.lang = voice.lang || getLang(langCode).bcp47;
     utter.rate = 1.02;
 
-    let finished = false;
-    const done = () => {
-      if (finished) return;
-      finished = true;
-      this.speaking = false;
-      callbacks?.onEnd?.();
-    };
-
-    utter.onstart = () => {
-      this.speaking = true;
-      callbacks?.onStart?.();
-    };
-    utter.onend = done;
-    utter.onerror = done;
-
+    this.activeUtter = utter;
+    this.pendingOnEnd = callbacks?.onEnd ?? null;
     this.speaking = true;
+
+    let started = false;
+    utter.onstart = () => {
+      if (seq !== this.speakSeq) return;
+      started = true;
+    };
+    utter.onend = () => this.finishActive(seq);
+    utter.onerror = () => this.finishActive(seq);
+
+    // Notify caller ONCE synchronously
     callbacks?.onStart?.();
-    window.speechSynthesis.speak(utter);
+
+    const dispatchSpeak = () => {
+      if (seq !== this.speakSeq) return;
+      try {
+        window.speechSynthesis.speak(utter);
+      } catch {
+        this.finishActive(seq);
+        return;
+      }
+
+      // If iOS Safari silently ignores async speak() (outside user gesture), unmute promptly after 1.6s!
+      this.startProbeTimer = setTimeout(() => {
+        if (seq !== this.speakSeq) return;
+        if (!started && !window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
+          this.finishActive(seq);
+        }
+      }, 1600);
+
+      // Hard upper bound watchdog so mic can NEVER remain muted forever
+      const maxMs = Math.min(25_000, Math.max(4_500, clean.length * 140));
+      this.watchdogTimer = setTimeout(() => this.finishActive(seq), maxMs);
+    };
+
+    // Avoid WebKit's same-tick cancel()+speak() deadlock by deferring 40ms when cancelling prior audio
+    if (hadActive) {
+      setTimeout(dispatchSpeak, 40);
+    } else {
+      dispatchSpeak();
+    }
     return true;
   }
 }

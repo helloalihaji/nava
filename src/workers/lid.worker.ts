@@ -84,6 +84,7 @@ self.onmessage = async (ev: MessageEvent) => {
       const langB = String(m.langB);
       const pcmBytes = pcm.length * 4;
       const audioPtr = ex.tinylid_alloc(pcmBytes);
+      if (!audioPtr) throw new Error(`tinylid_alloc failed (${pcmBytes} bytes)`);
       new Float32Array(rt.memory.buffer, audioPtr, pcm.length).set(pcm);
 
       let speechPtr = audioPtr;
@@ -93,6 +94,7 @@ self.onmessage = async (ev: MessageEvent) => {
       try {
         if (hasVad) {
           allocatedSpeech = ex.tinylid_alloc(pcmBytes);
+          if (!allocatedSpeech) throw new Error(`tinylid_alloc speech failed (${pcmBytes} bytes)`);
           const writtenRaw = ex.tinylid_speech(lidPtr, audioPtr, pcm.length, allocatedSpeech);
           const written = Number(writtenRaw);
           if (written >= 0) {
@@ -116,11 +118,16 @@ self.onmessage = async (ev: MessageEvent) => {
         }
 
         const nLangs = langs.length;
-        const probsPtr = ex.tinylid_alloc(nLangs * 4);
-        const restrictedPtr = ex.tinylid_alloc(nLangs * 4);
-        const candBuf = putCString(`${langA},${langB}`);
+        let probsPtr = 0;
+        let restrictedPtr = 0;
+        let candBuf: [number, number] | null = null;
 
         try {
+          probsPtr = ex.tinylid_alloc(nLangs * 4);
+          restrictedPtr = ex.tinylid_alloc(nLangs * 4);
+          if (!probsPtr || !restrictedPtr) throw new Error("tinylid_alloc probs failed");
+          candBuf = putCString(`${langA},${langB}`);
+
           const rc = ex.tinylid_predict(lidPtr, speechPtr, speechLen, 16000, 0, probsPtr);
           if (rc !== 0) {
             self.postMessage({ type: "result", id: m.id, winner: null, speechSec });
@@ -157,9 +164,9 @@ self.onmessage = async (ev: MessageEvent) => {
             confidence,
           });
         } finally {
-          freeBuf(candBuf);
-          ex.tinylid_dealloc(probsPtr, nLangs * 4);
-          ex.tinylid_dealloc(restrictedPtr, nLangs * 4);
+          if (candBuf) freeBuf(candBuf);
+          if (probsPtr) ex.tinylid_dealloc(probsPtr, nLangs * 4);
+          if (restrictedPtr) ex.tinylid_dealloc(restrictedPtr, nLangs * 4);
         }
       } finally {
         if (allocatedSpeech) ex.tinylid_dealloc(allocatedSpeech, pcmBytes);
