@@ -1,4 +1,4 @@
-name: Deploy Nava PWA to GitHub Pages
+name: Deploy Goftogoo PWA to GitHub Pages
 
 on:
   push:

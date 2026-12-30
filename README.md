@@ -1,4 +1,4 @@
-# Nava — 100% Offline Live Voice Conversation Translator PWA
+# Goftogoo — 100% Offline Live Voice Conversation Translator PWA
 
 Lightweight, mobile-first, zero-backend **Live Voice Conversation Translator PWA** for face-to-face bilingual conversations — completely offline (Airplane Mode safe) after a one-time language pack download.
 

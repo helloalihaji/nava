@@ -354,8 +354,8 @@ export function mountApp(root: HTMLElement) {
         ].join("")
       : `
         <div class="empty-state">
-          <div class="brand-mark"><img src="./icons/icon.svg" alt="Nava" /></div>
-          <h1 class="empty-title">Nava</h1>
+          <div class="brand-mark"><img src="./icons/icon.svg" alt="Goftogoo" /></div>
+          <h1 class="empty-title">Goftogoo</h1>
           <p class="empty-sub">
             100% offline face-to-face voice translator.<br />
             ${esc(langA.nativeName)} ⇄ ${esc(langB.nativeName)}

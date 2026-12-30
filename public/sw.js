@@ -1,10 +1,10 @@
-// Nava PWA Service Worker
+// Goftogoo PWA Service Worker
 // 1. Precaches the app shell and core WASM binaries so reloading offline works reliably.
 // 2. Adds COOP/COEP headers on same-origin responses so multi-threaded WASM (SharedArrayBuffer)
 //    also works on static hosts like GitHub Pages that don't support custom HTTP headers.
 // 3. Passes cross-origin model downloads straight through to our OPFS/IndexedDB packStore.
 
-const CACHE_NAME = "nava-shell-v4";
+const CACHE_NAME = "goftogoo-shell-v5";
 
 const PRECACHE_URLS = [
   "./",
